@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     environment:
       PULSE_PASSWORD: ${PULSE_PASSWORD:?Set PULSE_PASSWORD to at least 14 random characters}
+      PULSE_UPDATE_REPO: ${PULSE_UPDATE_REPO:-}
+      PULSE_UPDATE_PUBLIC_KEY: ${PULSE_UPDATE_PUBLIC_KEY:-}
       PULSE_UPDATE_TOKEN: ${PULSE_UPDATE_TOKEN:-}
       PULSE_COOKIE_SECURE: ${PULSE_COOKIE_SECURE:-0}
       PULSE_HOST: ${PULSE_HOST:-localhost}

@@ -12,6 +12,9 @@ logging.getLogger("werkzeug").setLevel(logging.ERROR)
 mock=Fake()
 usage={}
 writes=[]
+await_cancel = threading.Event()
+first_probe = threading.Event()
+resume_probe = threading.Event()
 limited=set()
 catalog=[]
 catalog_error=False
@@ -50,6 +53,9 @@ def remote(url, path, headers=None, data=None, method=None):
             mock.groups[aid]=data["group_ids"]
         return row(next(x for x in mock.snapshot()["accounts"] if x["id"]==aid))
     if path=="/v1/responses":
+        if await_cancel.is_set():
+            first_probe.set()
+            assert resume_probe.wait(15), "cancel response timed out"
         gid={"Bearer key-demo1":11, "Bearer key-demo2":13}[headers["Authorization"]]
         members=[i for i,g in mock.groups.items() if gid in g]
         if gid==13:
@@ -320,9 +326,17 @@ with ExitStack() as stack:
     click('[data-val=dash]')
     click('.actions [data-act=sample]')
     assert '2 个可测账号' in p.locator('dialog').inner_text()
-    click('dialog [type=submit]')
-    p.wait_for_selector('[data-act=cancel]',timeout=7000)
-    click('[data-act=cancel]')
+    # Cancel during the first in-flight probe, independently of browser poll timing.
+    await_cancel.set()
+    try:
+        click('dialog [type=submit]')
+        assert first_probe.wait(10), "first probe did not start"
+        with p.expect_response(lambda r: urlsplit(r.url).path.endswith('/cancel')) as response:
+            click('[data-act=cancel]')
+        assert response.value.ok
+    finally:
+        await_cancel.clear()
+        resume_probe.set()
     p.wait_for_function("() => site.round?.state==='cancelled' && !busy()", timeout=12000)
     assert p.evaluate("site.bindings.length") == 0
     assert mock.groups==Fake().groups

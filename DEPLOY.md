@@ -13,15 +13,33 @@ docker compose up -d --build
 docker compose ps
 ```
 
+首次构建需访问 Docker Hub、PyPI 和 raw.githubusercontent.com（校验固定的指纹参考库）。服务在服务器上只监听回环地址的 18967 端口。以下转发示例使用你电脑上的 18968 端口，可同时保留原有的本机实例。
+
 从服务器的 `.env` 安全读取初始化口令，妥善保存。通过 SSH 转发访问管理界面。
 
 ```sh
-ssh -N -L 18967:127.0.0.1:18967 user@server
+ssh -N -L 18968:127.0.0.1:18967 user@server
 ```
 
-访问 [Pulse](http://127.0.0.1:18967/) 后创建管理员，再到“系统管理 → 用户管理”给其他用户创建登录账号。使用反向代理时，在 `.env` 中设置 `PULSE_HOST` 为访问域名，设置 `PULSE_COOKIE_SECURE=1`，代理保留 Host，使用 HTTPS 并限制管理入口来源。部署初始化口令至少 14 位，管理员和普通用户的登录密码至少 6 位。
+访问 [Pulse](http://127.0.0.1:18968/) 后创建管理员，再到“系统管理 → 用户管理”给其他用户创建登录账号。使用反向代理时，在 `.env` 中设置 `PULSE_HOST` 为访问域名，设置 `PULSE_COOKIE_SECURE=1`，代理保留 Host，使用 HTTPS 并限制管理入口来源。部署初始化口令至少 14 位，管理员和普通用户的登录密码至少 6 位。
 
 无需 Docker 时见 [README](README.md) 中的 Python 安装说明。使用固定启动器 `launch.py`，直接运行 `app.py` 时在线更新不可用。
+
+## 将本机数据迁入服务器（可选）
+
+直接部署时服务器使用空卷。若要沿用本机原账号、站点、密钥和历史记录，先在本机暂停自动任务，确认无检测或临时分组任务后停止本机进程。完整备份实际的 `PULSE_DATA` 目录，含 `master.key`、SQLite 及其附属文件和已有的 `updates`。外部配置的 `PULSE_KEY` 需从原环境单独迁移。仅通过加密通道传输，切勿放入代码仓或网站目录。
+
+使用与原实例相同的基础版本。先在服务器新项目中配置 `.env` 并构建镜像，**在首次启动之前**把备份目录挂载到临时容器中复制。只允许导入空卷。以下命令中的 `/secure/pulse-data` 指直接包含 `pulse.sqlite` 的目录。
+
+```sh
+docker compose build
+docker compose run --rm --no-deps -v /secure/pulse-data:/restore:ro pulse \
+  sh -ec 'test -f /restore/pulse.sqlite && test -z "$(ls -A /data)" && cp -R /restore/. /data/'
+docker compose up -d
+docker compose ps
+```
+
+备份目录应只允许受信任的用户和容器内 UID 10001 读取。已有用户时直接使用原密码登录。核对站点、管理员、分组和最近记录，确保旧实例已停止，再恢复新实例的巡检。若要撤回迁移，先停服务器实例，再恢复本机实例。
 
 ## 管理员更新与回退
 
