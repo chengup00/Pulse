@@ -1,0 +1,29 @@
+services:
+  pulse:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      PULSE_PASSWORD: ${PULSE_PASSWORD:?Set PULSE_PASSWORD to at least 14 random characters}
+      PULSE_UPDATE_TOKEN: ${PULSE_UPDATE_TOKEN:-}
+      PULSE_COOKIE_SECURE: ${PULSE_COOKIE_SECURE:-0}
+      PULSE_HOST: ${PULSE_HOST:-localhost}
+      PULSE_KEY: ${PULSE_KEY:-}
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:18967/', timeout=4).close()"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 45s
+    ports:
+      - "127.0.0.1:18967:18967"
+    volumes:
+      - pulse_state:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=96m,mode=1777
+volumes:
+  pulse_state:
