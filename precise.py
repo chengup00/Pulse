@@ -1,4 +1,5 @@
 """Temporary, journaled account-to-group bindings for targeted quality probes."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
@@ -158,9 +159,12 @@ def confirm(m, gid, aid, original):
 @contextmanager
 def temporary_group(m, a, gid):
     aid, original = a["id"], a["groups"]
-    if m.client.accounts(gid):
-        raise Problem(f"检测组 #{gid} 已被占用，未修改该组")
-    before = m.client.account(aid)
+    try:
+        if m.client.accounts(gid):
+            raise Problem(f"检测组 #{gid} 已被占用，未修改该组")
+        before = m.client.account(aid)
+    except subapi.ReadUnavailable as exc:
+        raise subapi.BeforeWriteReadUnavailable(str(exc)) from exc
     if sorted(before["groups"]) == sorted(original) and not before["ready"]:
         raise AccountUnavailable(before.get("reason") or "目标账号暂不可用")
     if not eligible(before, m.p) or sorted(before["groups"]) != sorted(original):
@@ -173,7 +177,7 @@ def temporary_group(m, a, gid):
     try:
         try:
             m.client.replace_groups(aid, original, original + [gid])
-        except AccountUnavailable:
+        except (AccountUnavailable, subapi.BeforeWriteReadUnavailable):
             # The adapter rejected the precondition before sending a PUT.
             m.db.execute("DELETE FROM bindings WHERE site=? AND aid=?", m.sid, aid)
             raise
@@ -237,7 +241,9 @@ def scan(m, target=None, fingerprint=False, template=None, *, scheduled=False, j
     db.execute("""INSERT OR REPLACE INTO rounds(site,started,total,planned,state)
                   VALUES(?,?,?,?,'running')""", sid, int(time.time()), len(candidates), planned)
     lock, stop, results, errors = threading.Lock(), threading.Event(), [], []
-    iterator = iter(candidates[:planned])
+    preflight_errors = []
+    pending = deque(candidates[:planned])
+    reserves = iter(candidates[planned:])
 
     def worker(gid):
         key = slots[gid]
@@ -245,7 +251,7 @@ def scan(m, target=None, fingerprint=False, template=None, *, scheduled=False, j
             with lock:
                 if stop.is_set() or db.rows("SELECT cancel FROM rounds WHERE site=?", sid)[0]["cancel"]:
                     return
-                a = next(iterator, None)
+                a = pending.popleft() if pending else None
             if not a:
                 return
             aid = a["id"]
@@ -277,6 +283,19 @@ def scan(m, target=None, fingerprint=False, template=None, *, scheduled=False, j
                     results.append(result)
                 db.execute("UPDATE rounds SET done=done+1 WHERE site=?", sid)
             except Exception as exc:
+                # A precondition GET can fail during *cleanup* too. Never dispatch
+                # another account while this slot has an unresolved binding.
+                if (scheduled and isinstance(exc, subapi.BeforeWriteReadUnavailable)
+                        and not db.rows("SELECT 1 FROM bindings WHERE site=? AND gid=?", sid, gid)):
+                    db.log(sid, "skip", "账号预检读取失败，未加组、未发模型请求 · " + str(exc), aid)
+                    # Nothing was spent. Reuse this slot's budget for a peer
+                    # from the same priority-filtered candidate set, if any.
+                    with lock:
+                        preflight_errors.append(str(exc))
+                        replacement = next(reserves, None)
+                        if replacement:
+                            pending.append(replacement)
+                    continue
                 if (target is None or job) and isinstance(exc, AccountUnavailable):
                     db.log(sid, "skip", str(exc), aid)
                     continue
@@ -295,8 +314,16 @@ def scan(m, target=None, fingerprint=False, template=None, *, scheduled=False, j
         if bindings(m):
             raise Problem("存在未清理的检测组关联")
         if errors:
-            raise errors[0]
+            # A temporary error on another slot must never mask lost authorization
+            # or an integrity failure that needs human attention.
+            def priority(exc):
+                if isinstance(exc, RemoteError):
+                    return 0 if exc.code in (401,403) else (2 if exc.code in (429,502,503,504) else 1)
+                return 2 if isinstance(exc, (subapi.ReadUnavailable, subapi.ProbeTransportUnavailable)) else 1
+            raise min(errors, key=priority)
         cancelled = db.rows("SELECT cancel FROM rounds WHERE site=?",sid)[0]["cancel"]
+        if not cancelled and len(preflight_errors) == len(candidates):
+            raise subapi.ReadUnavailable(f"本轮 {len(candidates)} 个账号均未完成预检 · {preflight_errors[0]}")
         if not cancelled and not fingerprint:
             insights.finish(m, results, int(time.time()), scheduled=scheduled, job=job)
         status = "cancelled" if cancelled else (

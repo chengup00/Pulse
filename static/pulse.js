@@ -57,6 +57,17 @@ function authPage(){
 function scores(){return site.logs.filter(l=>l.kind==='sample'||l.kind==='retest')}
 function member(id){return site.snapshot.accounts.find(a=>a.id===id)}
 function group(id){return site.snapshot.groups.find(g=>g.id===id)?.name||'#'+id}
+function networkNotice(){
+ const net=site.network
+ if(!net||!['dash','accounts','queue','settings'].includes(page))return ''
+ const reason=net.reason?' · '+esc(net.reason):''
+ if(!net.paused)return `<div class="warning" role="status">${ic('triangle-alert')}<span>连续 ${esc(net.failures)} 轮连接失败${reason}。将按原计划继续巡检。</span></div>`
+ const next=page!=='settings'&&net.next_retry>time()?'下次检查 '+stamp(net.next_retry)+'。':''
+ return `<div class="warning network-notice" role="status">${ic('network')}
+ <div><strong>网络异常，巡检暂时中断${reason}</strong>
+ <div>每分钟只读检查一次，不消耗模型额度。${next}连接恢复后自动继续，手动暂停可取消自动恢复。</div></div>
+ ${page==='settings'?'':btn('pause','pause','暂停自动任务','border',busy()?'disabled':'')}</div>`
+}
 function shell(){
  const nav=key=>btn('nav',titles[key][1],titles[key][0],key===page?'nav selected':'nav',`data-val="${key}" ${key===page?'aria-current="page"':''}`)
  const opts=(demo()?[site]:state.sites).map(s=>`<option value="${s.id}" ${site.id===s.id?'selected':''}>${esc(s.name)}</option>`).join('')
@@ -67,12 +78,12 @@ function shell(){
  <h5>管理配置</h5>${nav('settings')}${nav('templates')}${nav('sites')}
  ${state.user?.role==='admin'?'<h5>系统管理</h5>'+nav('admin')+nav('system'):''}
  <div class="spacer"></div>
- <div class="aside-state">${ic('radio',17)}<div><b>${demo()?'本机演示':busy()?'正在执行任务':site.policy.enabled?'自动巡检已开启':'手动检测'}</b><small>${demo()?'无外部请求':site.policy.auto?'允许自动迁移':'自动迁移已关闭'}</small></div></div>
+ <div class="aside-state">${ic('radio',17)}<div><b>${demo()?'本机演示':site.network?.paused?'巡检暂时中断':busy()?'正在执行任务':site.policy.enabled?'自动巡检已开启':'手动检测'}</b><small>${demo()?'无外部请求':site.network?.paused?'等待网络恢复':site.policy.auto?'允许自动迁移':'自动迁移已关闭'}</small></div></div>
  </aside><div class="overlay" data-act="menu"></div>
  <main><header>${tool('menu','menu','打开导航')}<strong class="mobile-site">${esc(site.name)}</strong>
  ${btn('jump','search','<span>查找账号</span><kbd>Ctrl K</kbd>','global-search','aria-label="查找账号" aria-keyshortcuts="Control+k"')}
  <div class="spacer"></div>
- ${demo()?status('演示数据','amber'):`<span class="last-sync">${status(site.error?'需关注':busy()?'执行中':'已连接',site.error?'rose':'teal')}<span>同步于 ${stamp(site.snapshot.synced)}</span></span>`}
+ ${demo()?status('演示数据','amber'):`<span class="last-sync">${site.error?status('需关注','rose'):site.network?status(site.network.paused?'等待重连':'连接不稳','amber'):status(busy()?'执行中':'已连接')}<span>同步于 ${stamp(site.snapshot.synced)}</span></span>`}
  ${btn('add','plus','<span>接入站点</span>','border add-site','aria-label="接入站点"')}${state.user?
    btn('account-info','',`<b>${esc(state.user.username[0].toUpperCase())}</b><span>${esc(state.user.username)}</span>${ic('chevron-down',14)}`,'account-trigger','aria-haspopup="dialog" title="查看账号信息" aria-label="查看账号信息"'):
    state.lockable?tool('lock','lock','锁定平台'):''}</header><div class="content" id="content"></div></main>
@@ -92,9 +103,10 @@ function render(){
  accounts:btn('sync','refresh-cw','同步账号','border',wait)+(precision()?detect:btn('fingerprint','scan-line','指纹检测','primary',wait))
  })[page]||''
  const context=['dash','accounts'].includes(page)&&p.main?
-    `<div class="scope-info"><span>${ic('cpu',14)}${esc(p.model)}</span><span>${ic('network',14)}${esc(group(p.main))}</span>${p.enabled?`<span>${ic('clock-3',14)}每 ${p.interval} 分钟</span>`:''}</div>`:''
+    `<div class="scope-info"><span>${ic('cpu',14)}${esc(p.model)}</span><span>${ic('network',14)}${esc(group(p.main))}</span>${p.enabled&&!site.network?.paused?`<span>${ic('clock-3',14)}每 ${p.interval} 分钟</span>`:''}</div>`:''
  $('#content').innerHTML=`<div class="title"><div><h1>${titles[page][0]}</h1>${context}</div><div class="actions">${action}</div></div>
  ${site.error?`<div class="warning">${ic('triangle-alert')}${esc(site.error)}</div>`:''}
+ ${networkNotice()}
  ${p.circuit_until>time()?`<div class="warning">${ic('shield-alert')}模型级熔断中，暂停自动隔离至 ${esc(stamp(p.circuit_until,true))}。${esc(p.circuit_reason||'')}</div>`:''}
  ${!demo()&&site.budgetExhausted?`<div class="warning">${ic('circle-alert')}近 24 小时检测预算已用尽，预算释放后会自动恢复。</div>`:''}
  ${!demo()&&!site.snapshot.usage?'<div class="warning">缺少 usage.read 权限，已禁止账号质量判定。</div>':''}
@@ -177,7 +189,7 @@ function accountStatus(a){
  return badge+status(a.reason||'暂不可测','blue')+(note?`<small class="reset-note">${esc(note)}</small>`:'')+pending
 }
 function queueView(){
- const p=site.policy,scheduled=p.auto&&p.enabled
+ const p=site.policy,scheduled=p.auto&&p.enabled&&!site.network?.paused
  const tracked=new Set(site.holds.map(h=>h.aid))
  const others=site.snapshot.accounts.filter(a=>p.hold&&a.groups.includes(p.hold)&&!tracked.has(a.id))
  const rows=site.holds.map(h=>{
@@ -332,7 +344,7 @@ async function act(el){
    return notice('演示数据不执行远端操作，请先接入站点')
  }
  if(a==='handoff')return dialog('移交人工处理',`<div class="warning">此账号将退出自动复检，全部自动任务暂停。远端分组保持原状。</div>`+field('确认账号编号 '+id,'confirm','','text','required'),'确认移交',async d=>{await api(site.id+'/handoff',{aid:id,...d});modal.close();await refresh()})
- if(a==='pause')return dialog('暂停自动任务？','<p>暂停定时检测和自动迁移，清空待复核队列。现有分组保持不变。</p>'+(policyDirty()?'<div class="warning">当前未保存的修改将丢失。</div>':''),'确认暂停',async()=>{await api(site.id+'/pause',{});modal.close();await refresh();notice('已暂停自动任务')})
+ if(a==='pause')return dialog('暂停自动任务？',`<p>暂停定时检测和自动迁移，清空待复核队列。现有分组保持不变。${site.network?.paused?'即使网络恢复，也需手动重新开启定时检测。':''}</p>`+(policyDirty()?'<div class="warning">当前未保存的修改将丢失。</div>':''),'确认暂停',async()=>{await api(site.id+'/pause',{});modal.close();await refresh();notice('已暂停自动任务')})
  if(['sync','sample','review','fingerprint'].includes(a)){
    if(a!=='sync'&&!site.policy.main)return navigate('settings')
    const sid=site.id
@@ -387,6 +399,6 @@ document.addEventListener('submit',async e=>{
  try{await api(site.id+'/policy',d);await refresh(site.id,false);navigate('dash');notice('检测策略已保存')}
  catch(err){policyError(err.message)}
 })
-setInterval(()=>{if(site&&!demo()&&['dash','accounts','queue'].includes(page)&&!busy()&&!changingInput())refresh().catch(e=>notice(e.message,true))},30000)
+setInterval(()=>{if(site&&!demo()&&['dash','accounts','queue'].includes(page)&&!busy()&&!changingInput())refresh(site.id,true,false,true).catch(e=>notice(e.message,true))},30000)
 modal.addEventListener('close',()=>{if(!modal.open){modal.classList.remove('inspector');resumeRender()}})
 refresh().catch(e=>{if(!modal.open)notice(e.message,true)})

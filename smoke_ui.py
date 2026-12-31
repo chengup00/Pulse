@@ -359,6 +359,7 @@ with ExitStack() as stack:
     mock.groups[3]=[12]
     click('[data-act=sync]')
     p.wait_for_selector('.reset-note')
+    p.wait_for_function('() => !busy()', timeout=12000)
     assert '账号限流' in p.locator('#rows').inner_text()
     assert '预计解限' in p.locator('#rows').inner_text()
     assert '当前优先级 50' in p.locator('.round-panel').inner_text()
@@ -392,9 +393,22 @@ with ExitStack() as stack:
     assert p.locator('#modal .scroll').evaluate("el=>el.scrollWidth<=el.clientWidth")
     click('[data-act=close]')
     print('passive signals, quick follow-up and peer references verified')
+    site_id=p.evaluate("site.id")
+    srv.app.store.execute("INSERT INTO network_state VALUES(?,3,strftime('%s','now')+60,?)",site_id,'管理接口连接超时')
+    p.evaluate("() => refresh()")
+    assert '每分钟' in p.locator('.network-notice').inner_text()
+    assert p.evaluate("document.body.scrollWidth<=375")
+    click('.network-notice [data-act=pause]')
+    assert '需手动重新开启' in p.locator('#modal').inner_text()
+    click('#modal [data-act=close]')
+    srv.app.store.execute("DELETE FROM network_state WHERE site=?",site_id)
+    p.evaluate("() => refresh()")
+    assert not p.locator('.network-notice').count()
     for view in ['dash','queue','accounts','events','templates','settings','admin','system','sites']:
         click('button[data-act=menu]')
         if view=='dash':
+            p.evaluate("() => refresh(site.id,true,false,true)")
+            assert p.evaluate("root.classList.contains('open')")
             click('[data-picker=site-switch]')
             assert p.locator('#choice-list [aria-selected=true]').count()==1
             p.keyboard.press('Escape')

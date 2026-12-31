@@ -55,7 +55,7 @@ function detail(aid){
  const groups=a.groups.map(group).join(' / ')||'未分组'
  const hold=a.h
  const review=hold?(hold.stage!=='hold'?'分组迁移待核查':
-   `复检通过 ${hold.passed||0} / 2 次 · ${site.policy.auto&&site.policy.enabled?'最早 '+stamp(hold.due,true)+' 复检':'定时复检已暂停'}`):
+   `复检通过 ${hold.passed||0} / 2 次 · ${site.policy.auto&&site.policy.enabled&&!site.network?.paused?'最早 '+stamp(hold.due,true)+' 复检':'定时复检已暂停'}`):
    site.policy.hold&&a.groups.includes(site.policy.hold)?'未纳入自动复检':''
  const content=`<section class="inspector-account">
    <div class="inspector-identity">${who(a)}<div class="inspector-state">${accountStatus(a)}</div></div>

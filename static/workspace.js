@@ -97,7 +97,7 @@ function matchesAccount(a,word){
 function changingInput(){
  return activePicker||modal.open||root.classList.contains('open')||$('#search:focus')||page==='settings'||document.hidden
 }
-async function refresh(id=site?.id,redraw=true,switching=false){
+async function refresh(id=site?.id,redraw=true,switching=false,background=false){
  const request=++refreshId
  const next=await api('state'+(id?'?site='+id:''))
  if(request!==refreshId)return
@@ -109,10 +109,11 @@ async function refresh(id=site?.id,redraw=true,switching=false){
  if(next.authRequired||next.setupRequired){site=null;root.innerHTML=authPage();return}
  site=next.site||(example??=simulate())
  finishReceipt()
- if(redraw||changed)render()
+ // The user may have opened the picker or mobile menu during the request.
+ if(changed||(redraw&&(!background||!changingInput())))render()
  else pendingRender=true
  clearTimeout(jobTimer)
- if(busy())jobTimer=setTimeout(()=>refresh(site.id,!changingInput()).catch(e=>notice(e.message,true)),1800)
+ if(busy())jobTimer=setTimeout(()=>refresh(site.id,true,false,true).catch(e=>notice(e.message,true)),1800)
 }
 function resumeRender(){
  if(pendingRender&&site&&!changingInput())render()
@@ -179,7 +180,7 @@ function roundPanel(){
  return `<div class="round-panel${active?' running':''}">
  <div class="monitor-scope">${ic('radar',16)}<b>${esc(precision()?'精准巡检':'随机抽样')}</b><span>${esc(note)}</span>${progress}</div>
  ${!active&&precision()&&r?`<span class="last-run" title="开始于 ${stamp(r.started,true)} · 失败 ${r.failed} 个">上次${last[r.state]||'检测'} ${r.done}/${r.total}</span>`:''}
- ${!active&&p.enabled&&site.due?`<span class="next-run">${ic('timer',15)}<span data-next-time></span></span>`:''}
+ ${!active&&p.enabled&&!site.network?.paused&&site.due?`<span class="next-run">${ic('timer',15)}<span data-next-time></span></span>`:''}
  ${active?btn('cancel','pause',stopping?'等待清理':'停止本轮','border',stopping?'disabled':''):''}
  ${page==='dash'?qualitySummary():''}</div>`
 }

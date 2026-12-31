@@ -17,18 +17,78 @@ from waitress import serve
 
 import precise
 import pulse_analytics
-from monitor import Store, Monitor, DEFAULT, Problem, RemoteError, now, encode
-from subapi import Client, origin, login
+from monitor import Store, Monitor, DEFAULT, NETWORK_LIMIT, Problem, RemoteError, now, encode
+from subapi import Client, origin, login, ReadUnavailable, ProbeTransportUnavailable
 
 
 def due_jobs(store, stamp):
-    # Regular patrols and confirmations have independent deadlines and share one site lock.
-    return store.rows("""SELECT id, due, (SELECT min(due) FROM followups WHERE site=sites.id) AS next_check
-        FROM sites WHERE json_extract(policy,'$.enabled') AND
-        (SELECT count(*) FROM spend WHERE site=sites.id AND ts>?) < json_extract(policy,'$.budget')
-        AND (due<=? OR next_check<=? OR (json_extract(policy,'$.auto') AND EXISTS
-        (SELECT 1 FROM holds WHERE site=sites.id AND stage='hold' AND due<=?)))""",
-        stamp-86400, stamp, stamp, stamp)
+    # An outage suppresses *all* patrols, follow-ups and quarantine jobs, even overdue ones.
+    # Checking connectivity costs no model quota and is allowed with an exhausted budget.
+    return store.rows("""SELECT s.id, s.due, (SELECT min(due) FROM followups WHERE site=s.id) AS next_check,
+                         coalesce(n.failures,0)>=? AS recovering
+        FROM sites s LEFT JOIN network_state n ON n.site=s.id
+        WHERE json_extract(s.policy,'$.enabled') AND coalesce(n.next_retry,0)<=?
+        AND (recovering OR (
+          (SELECT count(*) FROM spend WHERE site=s.id AND ts>?) < json_extract(s.policy,'$.budget')
+          AND (s.due<=? OR next_check<=? OR (json_extract(s.policy,'$.auto') AND EXISTS
+              (SELECT 1 FROM holds WHERE site=s.id AND stage='hold' AND due<=?)))))""",
+        NETWORK_LIMIT, stamp, stamp-86400, stamp, stamp, stamp)
+
+
+SCHEDULED = ("tick", "followup", "recover")
+
+
+def schedule_allowed(store, sid, mode, policy, stamp):
+    # The user might have paused the site between the scheduler query and acquiring the lock.
+    if not policy["enabled"]:
+        return False
+    network = store.network(sid)
+    if network and network["next_retry"] > stamp:
+        return False
+    if mode == "recover":
+        return bool(network and network["paused"])
+    return not (network and network["paused"]) and store.spent(sid) < policy["budget"]
+
+
+def scheduled_mode(row, stamp):
+    if row["recovering"]:
+        return "recover"
+    check = row["next_check"]
+    return "followup" if check is not None and check <= min(row["due"], stamp) else "tick"
+
+
+def run_job(store, sid, mode, target=None, template_id=None, confirmed_group=None):
+    scheduled = mode in SCHEDULED
+    try:
+        monitor = Monitor(store, sid)
+        if mode == "recover":
+            monitor.check_connection()
+        else:
+            monitor.cycle(mode, target, template_id, confirmed_group)
+        if scheduled or (mode == "sync" and monitor.s["snapshot"]["usage"] and not store.unresolved(sid)):
+            store.network_ok(sid)
+    except Problem as exc:
+        pending = store.unresolved(sid)
+        remote = isinstance(exc, RemoteError)
+        transient = (isinstance(exc, (ReadUnavailable, ProbeTransportUnavailable)) or
+                     (remote and exc.admin_read and exc.code in (502, 503, 504)))
+        if scheduled and not pending and (transient or (mode == "recover" and remote and exc.code == 429)):
+            store.network_failed(sid, str(exc), mode, model_attempted=isinstance(exc, ProbeTransportUnavailable))
+            return
+        # No network retry or automatic restart for a write whose result is unknown.
+        stop = pending or (remote and exc.code in (401, 403)) or scheduled
+        if not pending and remote and exc.code in (429, 502, 503, 504):
+            stop = False
+        message = str(exc)
+        if stop and "已停止" not in message:
+            message += "，已暂停自动任务"
+        store.fault(sid, message, stop)
+        if target is None and mode not in ("followup", "recover"):
+            store.execute("UPDATE sites SET due=? WHERE id=?", now()+300, sid)
+            if not stop:
+                store.execute("UPDATE holds SET due=? WHERE site=? AND due<=?", now()+300, sid, now())
+    except Exception:
+        store.fault(sid, "任务异常或记录重复，已停用自动任务", True)
 
 
 def create_app(folder):
@@ -519,22 +579,7 @@ def create_app(folder):
 
     def run(sid, mode, target, template_id=None, confirmed_group=None):
         try:
-            Monitor(store, sid).cycle(mode, target, template_id, confirmed_group)
-        except Problem as exc:
-            stop = (mode in ("tick","followup") or isinstance(exc, RemoteError) and exc.code in (401,403)
-                    or bool(store.rows("SELECT aid FROM holds WHERE site=? AND stage='check'",sid)))
-            if isinstance(exc, RemoteError) and exc.code in (429, 502, 503, 504):
-                stop = False
-            message = str(exc)
-            if stop and "已停止" not in message:
-                message += "，已暂停自动任务"
-            store.fault(sid, message, stop)
-            if target is None and mode != "followup":
-                store.execute("UPDATE sites SET due=? WHERE id=?", now()+300, sid)
-                if not stop:
-                    store.execute("UPDATE holds SET due=? WHERE site=? AND due<=?", now()+300, sid, now())
-        except Exception:
-            store.fault(sid, "任务异常或记录重复，已停用自动任务", True)
+            run_job(store, sid, mode, target, template_id, confirmed_group)
         finally:
             locks[sid].release()
 
@@ -544,7 +589,7 @@ def create_app(folder):
         try:
             current = store.site(sid)
             p = current["policy"]
-            if mode in ("tick", "followup") and (not p["enabled"] or store.spent(sid) >= p["budget"]):
+            if mode in SCHEDULED and not schedule_allowed(store, sid, mode, p, now()):
                 locks[sid].release()
                 return False
             if template_id is not None:
@@ -607,8 +652,7 @@ def create_app(folder):
             try:
                 stamp = now()
                 for row in due_jobs(store, stamp):
-                    check = row["next_check"]
-                    start_job(row["id"], "followup" if check is not None and check<=min(row["due"],stamp) else "tick")
+                    start_job(row["id"], scheduled_mode(row, stamp))
                 if stamp >= next_prune:
                     store.execute("DELETE FROM spend WHERE ts<=?", stamp-86400)
                     store.execute("DELETE FROM logs WHERE ts<?", stamp-90*86400)

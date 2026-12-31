@@ -49,6 +49,14 @@ h1{font-size:24px;letter-spacing:-.45px}
 .monitor-scope{gap:8px;color:#0a8070}
 .monitor-scope b{font-size:13px}
 .monitor-scope span{color:#52687a;margin-left:4px}
+.network-notice>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.network-notice strong{font-weight:600}
+@media(max-width:680px){
+ .network-notice{flex-wrap:wrap;align-items:flex-start}
+ .network-notice>.ic{margin-top:3px}
+ .network-notice>div{flex-basis:calc(100% - 30px)}
+ .network-notice button{margin-left:27px}
+}
 .next-run{gap:7px}
 .last-run,.next-run{border-left:1px solid var(--line);padding-left:18px;line-height:15px}
 .quality-summary{margin-left:auto;gap:5px;padding:6px 9px;height:auto;font-size:12px;color:var(--accent);background:var(--soft);white-space:normal}

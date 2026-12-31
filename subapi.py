@@ -1,6 +1,8 @@
 """Small v0.2.30 adapter. Never log response bodies, authorization headers or prompts."""
+import errno
 import ipaddress
 import json
+import logging
 import math
 import re
 import socket
@@ -26,9 +28,21 @@ class ProbeUnavailable(Problem):
     """Transport or output failure limited to the model endpoint."""
 
 
+class ReadUnavailable(Problem):
+    """Transient transport failure of a read-only management GET after retrying."""
+
+
+class BeforeWriteReadUnavailable(ReadUnavailable):
+    """The group precondition read failed before any write was attempted."""
+
+
+class ProbeTransportUnavailable(ProbeUnavailable):
+    """Transient model transport failure. The paid request must never be replayed."""
+
+
 class RemoteError(Problem):
-    def __init__(self, code, *, management=False):
-        self.code, self.management = code, management
+    def __init__(self, code, *, management=False, admin_read=False):
+        self.code, self.management, self.admin_read = code, management, admin_read
         super().__init__({
             401: "认证失效，请重新连接或检查密钥",
             403: "权限不足，或站点需要人工验证",
@@ -51,43 +65,112 @@ def origin(raw):
         raise Problem("请输入 HTTPS 站点根地址，不含路径、账号或参数") from None
 
 
+_RETRY_DELAYS = (0.25, 0.5, 1.0)
+_READ_BUDGET = 30
+_logger = logging.getLogger(__name__)
+
+
+def _failure(exc):
+    """Only return fixed labels. Transport exceptions may contain URLs, headers or bodies."""
+    err = urllib3.exceptions
+    if isinstance(exc, (ssl.SSLError, err.SSLError)):
+        return "TLS 证书验证或握手失败", False
+    if isinstance(exc, socket.gaierror):
+        return "DNS 暂时无法解析" if exc.errno == socket.EAI_AGAIN else "DNS 解析失败", exc.errno == socket.EAI_AGAIN
+    if isinstance(exc, err.NameResolutionError):
+        return "DNS 解析失败", True
+    if isinstance(exc, err.NewConnectionError):
+        return "连接失败", True
+    if isinstance(exc, err.ConnectTimeoutError):
+        return "连接超时", True
+    if isinstance(exc, err.ReadTimeoutError):
+        return "读取响应超时", True
+    if isinstance(exc, TimeoutError):
+        return "请求超时", True
+    if isinstance(exc, (ConnectionError, err.ProtocolError, err.IncompleteRead)):
+        return "连接中断或响应不完整", True
+    if isinstance(exc, OSError):
+        return "网络连接异常", exc.errno in {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN}
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, RecursionError)):
+        return "响应不是有效的 JSON", False
+    return "网络协议或响应格式异常", False
+
+
 def request(base, path, headers=None, data=None, method=None):
-    # Resolve once and pin that public address while keeping TLS verification on the hostname.
     host = urlsplit(origin(base))
+    method = method or ("GET" if data is None else "POST")
+    admin_read = method == "GET" and data is None and path.startswith("/api/v1/admin/")
+    model = path == "/v1/responses"
+    if admin_read:
+        label = "管理接口读取"
+    elif model:
+        label = "模型请求"
+    elif path.startswith("/api/v1/auth/"):
+        label = "认证请求"
+    elif method != "GET":
+        label = "管理接口写入"
+    else:
+        label = "站点读取"
+    deadline = time.monotonic() + (_READ_BUDGET if admin_read else 65)
+    attempt = 0
+    while True:
+        try:
+            return _request_once(host, path, headers, data, method, admin_read, deadline)
+        except (urllib3.exceptions.HTTPError, OSError, ValueError, OverflowError, RecursionError) as exc:
+            reason, temporary = _failure(exc)
+        if (admin_read and temporary and attempt < len(_RETRY_DELAYS)
+                and time.monotonic() + _RETRY_DELAYS[attempt] < deadline):
+            _logger.warning("%s%s，准备第 %d 次重试", label, reason, attempt + 1)
+            time.sleep(_RETRY_DELAYS[attempt])
+            attempt += 1
+            continue
+        message = label + reason + (f"（已重试 {attempt} 次）" if attempt else "")
+        _logger.warning("%s", message)
+        if admin_read and temporary:
+            raise ReadUnavailable(message)
+        if model and temporary:
+            raise ProbeTransportUnavailable(message)
+        if model:
+            raise ProbeUnavailable(message)
+        raise Problem(message)
+
+
+def _request_once(host, path, headers, data, method, admin_read, deadline):
+    # Re-check DNS on every attempt and pin the validated address for this connection.
     port = host.port or 443
-    try:
-        addresses = [a[4][0] for a in socket.getaddrinfo(host.hostname, port, type=socket.SOCK_STREAM)]
-        if not addresses or not all(ipaddress.ip_address(ip).is_global and
-                                    not ipaddress.ip_address(ip).is_multicast for ip in addresses):
-            raise Problem("仅允许公网 HTTPS 站点")
-        ip = next((s for s in addresses if ":" not in s), addresses[0])
-        with urllib3.HTTPSConnectionPool(ip, port, server_hostname=host.hostname,
-                assert_hostname=host.hostname, ssl_context=ssl.create_default_context()) as pool:
-            h = {"Host": host.netloc, "Content-Type": "application/json",
-                 "Accept": "application/json", "Accept-Encoding": "identity", **(headers or {})}
-            deadline = time.monotonic() + 65
-            with pool.urlopen(method or ("GET" if data is None else "POST"), path,
-                    headers=h, body=None if data is None else json.dumps(data).encode(),
-                    retries=False, redirect=False, preload_content=False,
-                    timeout=urllib3.Timeout(connect=6, read=55 if path == "/v1/responses" else 17)) as resp:
-                if not 200 <= resp.status < 300:
-                    raise RemoteError(resp.status, management=path.startswith("/api/v1/"))
-                buf = bytearray()
-                for chunk in resp.stream(32768, decode_content=False):
-                    buf.extend(chunk)
-                    if len(buf) > 6_000_000 or time.monotonic() > deadline:
-                        raise Problem("响应过大或超时")
-                obj = json.loads(buf)
-                if not isinstance(obj, dict):
-                    raise Problem("站点响应格式不匹配")
-                if path.startswith("/api/v1/"):
-                    if obj.get("code") != 0 or "data" not in obj:
-                        raise Problem("管理接口返回异常，请检查权限或二次验证要求")
-                    return obj["data"]
-                return obj, resp.headers.get("X-Client-Request-ID", "")
-    except (urllib3.exceptions.HTTPError, OSError, ValueError, UnicodeError, OverflowError):
-        error = ProbeUnavailable if path == "/v1/responses" else Problem
-        raise error("无法读取站点，检查网络、TLS 证书及接口响应") from None
+    addresses = [a[4][0] for a in socket.getaddrinfo(host.hostname, port, type=socket.SOCK_STREAM)]
+    if not addresses or not all(ipaddress.ip_address(ip).is_global and
+                                not ipaddress.ip_address(ip).is_multicast for ip in addresses):
+        raise Problem("仅允许公网 HTTPS 站点")
+    ip = next((s for s in addresses if ":" not in s), addresses[0])
+    with urllib3.HTTPSConnectionPool(ip, port, server_hostname=host.hostname,
+            assert_hostname=host.hostname, ssl_context=ssl.create_default_context()) as pool:
+        h = {"Host": host.netloc, "Content-Type": "application/json",
+             "Accept": "application/json", "Accept-Encoding": "identity", **(headers or {})}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        with pool.urlopen(method, path,
+                headers=h, body=None if data is None else json.dumps(data).encode(),
+                retries=False, redirect=False, preload_content=False,
+                timeout=urllib3.Timeout(total=remaining, connect=6, read=55 if path == "/v1/responses" else 17)) as resp:
+            if not 200 <= resp.status < 300:
+                raise RemoteError(resp.status, management=path.startswith("/api/v1/"), admin_read=admin_read)
+            buf = bytearray()
+            for chunk in resp.stream(32768, decode_content=False):
+                buf.extend(chunk)
+                if len(buf) > 6_000_000:
+                    raise Problem("响应过大")
+                if time.monotonic() > deadline:
+                    raise TimeoutError
+            obj = json.loads(buf)
+            if not isinstance(obj, dict):
+                raise Problem("站点响应格式不匹配")
+            if path.startswith("/api/v1/"):
+                if obj.get("code") != 0 or "data" not in obj:
+                    raise Problem("管理接口返回异常，请检查权限或二次验证要求")
+                return obj["data"]
+            return obj, resp.headers.get("X-Client-Request-ID", "")
 
 
 def tokens(response):
@@ -255,9 +338,9 @@ class Client:
                 self.refresh()
             hdr = {"Authorization": "Bearer " + self.secret["access"]}
         try:
-            return request(self.url, "/api/v1/admin/" + path, hdr, body, "PUT" if body else "GET")
+            return request(self.url, "/api/v1/admin/" + path, hdr, body, "PUT" if body is not None else "GET")
         except RemoteError as exc:
-            if exc.code != 401 or body or not self.secret.get("refresh"):
+            if exc.code != 401 or body is not None or not self.secret.get("refresh"):
                 raise
             self.refresh()
             return request(self.url, "/api/v1/admin/" + path,
@@ -325,7 +408,10 @@ class Client:
         return row
 
     def replace_groups(self, aid, before_ids, after_ids, *, cleanup=False, returning=False):
-        before = self.account(aid)
+        try:
+            before = self.account(aid)
+        except ReadUnavailable as exc:
+            raise BeforeWriteReadUnavailable(str(exc)) from exc
         if sorted(before["groups"]) != sorted(before_ids):
             raise Problem("分组或账号状态已发生变化，停止迁移")
         if returning and (len(before_ids) != 1 or len(after_ids) != 1 or cleanup):
@@ -337,7 +423,11 @@ class Client:
         if cleanup or set(before_ids) < set(after_ids):
             check_group_order(before, after_ids if cleanup else before_ids)
         self.admin(f"accounts/{int(aid)}", {"group_ids": after_ids})
-        if sorted(self.account(aid)["groups"]) != sorted(after_ids):
+        try:
+            after = self.account(aid)
+        except ReadUnavailable as exc:
+            raise Problem(f"分组写入未确认，请人工核查（{exc}）") from exc
+        if sorted(after["groups"]) != sorted(after_ids):
             raise Problem("分组写入未确认，请人工核查")
 
     def change_group(self, aid, source, target, *, returning=False):

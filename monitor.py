@@ -13,7 +13,8 @@ import passive
 import precise
 import pulse_analytics
 from quality import VERSION
-from subapi import AccountUnavailable, Client, Problem, ProbeUnavailable, RemoteError
+from subapi import (AccountUnavailable, BeforeWriteReadUnavailable, Client, Problem,
+                    ProbeUnavailable, RemoteError)
 
 
 DEFAULT = {"main": 0, "hold": 0, "review": 0, "model": "", "interval": 5,
@@ -37,6 +38,10 @@ def number(value, low, high):
     return value
 
 
+NETWORK_LIMIT = 3
+NETWORK_CHECK_SECONDS = 60
+
+
 class Store:
     def __init__(self, folder):
         path = Path(folder)
@@ -55,6 +60,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS sites(
               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, url TEXT UNIQUE, auth TEXT,
               secret BLOB, snapshot TEXT, policy TEXT, due INT DEFAULT 0, error TEXT DEFAULT '');
+            CREATE TABLE IF NOT EXISTS network_state(
+              site INTEGER PRIMARY KEY REFERENCES sites ON DELETE CASCADE,
+              failures INTEGER NOT NULL, next_retry INTEGER NOT NULL, reason TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS clear_network_on_pause AFTER UPDATE OF policy ON sites
+              WHEN NOT json_extract(NEW.policy,'$.enabled')
+              BEGIN DELETE FROM network_state WHERE site=NEW.id; END;
             CREATE TABLE IF NOT EXISTS logs(
               id INTEGER PRIMARY KEY AUTOINCREMENT, site INTEGER REFERENCES sites ON DELETE CASCADE,
               ts INTEGER, kind TEXT, aid INT, group_id INT, score INT, ms INT, rid TEXT, model TEXT, reported TEXT, detail TEXT,
@@ -222,6 +233,7 @@ class Store:
         s["logs"] = self.logs_public(sid, limit=300)
         s["logs_more"] = s["logs_total"] > len(s["logs"])
         s["holds"] = self.rows("SELECT * FROM holds WHERE site=? ORDER BY due", sid)
+        s["network"] = self.network(sid)
         s["spent"] = self.spent(sid)
         s["budgetExhausted"] = s["spent"] >= s["policy"]["budget"]
         stamp = now()
@@ -278,6 +290,45 @@ class Store:
                        (sid,stamp,sid,stamp-86400,budget))
             if not reserved.rowcount:
                 raise Problem("已达到近 24 小时检测预算")
+
+    def network(self, sid):
+        rows = self.rows("SELECT failures,next_retry,reason FROM network_state WHERE site=?", sid)
+        return dict(rows[0], paused=rows[0]["failures"] >= NETWORK_LIMIT) if rows else None
+
+    def unresolved(self, sid):
+        return bool(self.rows("""SELECT 1 FROM bindings WHERE site=?
+                       UNION ALL SELECT 1 FROM holds WHERE site=? AND stage!='hold' LIMIT 1""", sid, sid))
+
+    def network_failed(self, sid, reason, mode, *, model_attempted=False):
+        # Called under the site lock. Only the scheduler can enter recovery.
+        stamp = now()
+        with self.db() as db:
+            row = db.execute("""SELECT json_extract(policy,'$.interval') AS minutes
+                             FROM sites WHERE id=? AND json_extract(policy,'$.enabled')""", (sid,)).fetchone()
+            if not row:
+                return
+            prev = db.execute("SELECT failures,reason FROM network_state WHERE site=?", (sid,)).fetchone()
+            count = min(NETWORK_LIMIT, 1 + (prev["failures"] if prev else 0))
+            paused = count >= NETWORK_LIMIT
+            delay = NETWORK_CHECK_SECONDS if paused or mode == "followup" else row["minutes"] * 60
+            retry = stamp + delay
+            db.execute("INSERT OR REPLACE INTO network_state(site,failures,next_retry,reason) VALUES(?,?,?,?)",
+                       (sid, count, retry, reason))
+            if mode == "tick" and (not paused or model_attempted):
+                db.execute("UPDATE sites SET due=? WHERE id=?", (stamp + row["minutes"] * 60, sid))
+            db.execute("UPDATE sites SET error='' WHERE id=?", (sid,))
+            # Repeated identical maintenance checks must not flood the event list.
+            if not prev or prev["failures"] != count or reason != prev["reason"]:
+                action = ("临时暂停巡检，每分钟检查连接" if paused else f"{delay//60} 分钟后重试")
+                detail = f"{reason} · 连续 {count} 轮网络异常，{action}"
+                db.execute("INSERT INTO logs(site,ts,kind,detail) VALUES(?,?,'warn',?)", (sid, stamp, detail))
+
+    def network_ok(self, sid):
+        with self.db() as db:
+            if db.execute("DELETE FROM network_state WHERE site=?", (sid,)).rowcount:
+                db.execute("UPDATE sites SET error='' WHERE id=?", (sid,))
+                db.execute("INSERT INTO logs(site,ts,kind,detail) VALUES(?,?,'sync',?)",
+                           (sid, now(), "站点连接已恢复，继续按原策略检测"))
 
     def fault(self, sid, message, stop=False):
         if stop:
@@ -531,7 +582,7 @@ class Monitor:
                         self.sid, aid, p["main"], now()+p["recheck"]*60)
         try:
             self.log_move(aid, p["main"], p["hold"], "隔离")
-        except AccountUnavailable as exc:
+        except (AccountUnavailable, BeforeWriteReadUnavailable) as exc:
             self.db.execute("DELETE FROM holds WHERE site=? AND aid=?", self.sid, aid)
             self.db.log(self.sid, "skip", f"{exc}，未执行隔离", aid)
             return
@@ -543,6 +594,19 @@ class Monitor:
         self.db.execute("UPDATE holds SET stage='hold',due=? WHERE site=? AND aid=?",
                         now()+60*self.p["recheck"], self.sid, aid)
         self.db.log(self.sid, "skip", f"{reason}，已推迟复检", aid)
+
+    def check_connection(self):
+        """No model probes, group changes, evaluation or follow-up work during recovery."""
+        if self.db.unresolved(self.sid):
+            raise Problem("有临时关联或分组迁移待核查")
+        snap = self.sync()
+        if not snap["usage"]:
+            raise Problem("缺少 usage.read 权限，无法确认账号归属")
+        if self.p["mode"] == "precise":
+            keys = self.keys.get("slot_keys", {})
+            precise.check_slots(self, {gid: keys.get(str(gid)) for gid in self.p["slots"]})
+        if self.p["auto"]:
+            self.can_move()
 
     def review(self, h, snap=None):
         p, aid = self.p, h["aid"]
@@ -561,7 +625,7 @@ class Monitor:
         self.db.execute("UPDATE holds SET stage='moving' WHERE site=? AND aid=?", self.sid, aid)
         try:
             self.log_move(aid, p["hold"], p["review"], "移入复检")
-        except AccountUnavailable as exc:
+        except (AccountUnavailable, BeforeWriteReadUnavailable) as exc:
             self.defer_review(aid, str(exc))
             return False
         count = 0
